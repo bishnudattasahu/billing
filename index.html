@@ -89,6 +89,7 @@ svg text{fill:var(--mute);font:11px var(--body)}
     <a href="#backup" data-v="backup">Backup</a>
     <div class="sp"></div>
     <button id="install" hidden>Install desktop app</button>
+    <button id="logout" hidden>Log out</button>
     <div class="store"><span id="mode" class="badge">Checking storage</span></div>
   </nav>
   <div class="main">
@@ -122,21 +123,54 @@ const S={data:{items:[],sales:[],expenses:[],credits:[],stockmoves:[]},db:null,m
 const LS="garment-ledger-v1";
 function lsLoad(){try{const j=JSON.parse(localStorage.getItem(LS)||"null");if(j)for(const c of COLS)S.data[c]=j[c]||[]}catch(e){}}
 function lsSave(){if(S.mode==="file"){fileSave();return}try{localStorage.setItem(LS,JSON.stringify(S.data))}catch(e){toast("Could not save in this browser.")}}
-function setMode(){const m=$("mode");m.textContent=S.mode==="cloud"?"Saved to your account":S.mode==="file"?"Saved on this computer":"Saved in this browser only";m.className="badge"+(S.mode!=="local"?" cloud":"")}
+function setMode(){const m=$("mode");m.textContent=S.mode==="cloud"?"Saved to your account":S.mode==="file"?"Saved on this computer":S.mode==="server"?"Saved on your server":S.mode==="sheet"?"Saved in your Google Sheet":"Saved in this browser only";m.className="badge"+(S.mode!=="local"?" cloud":"")}
+const remote=()=>S.mode==="server"||S.mode==="sheet";
+let sheetCfg=null;try{sheetCfg=JSON.parse(localStorage.getItem("garment-sheet-cfg")||"null")}catch(e){}
+async function sheetCall(obj,cfg){cfg=cfg||sheetCfg;
+  try{const r=await fetch(cfg.url,{method:"POST",body:JSON.stringify({key:cfg.key,...obj})});const j=await r.json();
+    if(j.error){if(j.error==="auth")toast("The Google Sheet secret is wrong. Reconnect from the Backup page.");else if(j.error==="busy")toast("The sheet is busy. Try again in a moment.");return null}
+    return j}catch(e){return null}}
+async function sheetSrv(method,path,body){
+  const p=path.split("/");
+  if(p[0]==="doc"&&method==="PUT")return sheetCall({action:"put",col:p[1],id:p[2],doc:body});
+  if(p[0]==="doc"&&method==="DELETE")return sheetCall({action:"del",col:p[1],id:p[2]});
+  if(p[0]==="restore")return sheetCall({action:"restore",mode:body.mode,data:body.data});
+  if(p[0]==="invoice-no")return sheetCall({action:"invoiceNo"});
+  if(p[0]==="settings")return sheetCall({action:"settings",storeName:body.storeName});
+  if(p[0]==="version")return sheetCall({action:"version"});
+  return null}
+async function srv(method,path,body){
+  if(S.mode==="sheet")return sheetSrv(method,path,body);
+  try{const r=await fetch("api/"+path,{method,headers:{"Content-Type":"application/json","X-Requested-With":"garment"},body:body===undefined?undefined:JSON.stringify(body)});
+    if(r.status===401){location.reload();return null}
+    if(!r.ok)return null;const t=await r.text();return t?JSON.parse(t):true}catch(e){return null}}
+async function syncServer(){
+  let d;
+  if(S.mode==="sheet"){d=await sheetCall({action:"all"});if(!d)throw new Error("sheet")}
+  else{const r=await fetch("api/data",{cache:"no-store"});if(r.status===401){location.reload();return}d=await r.json()}for(const c of COLS)S.data[c]=Array.isArray(d[c])?d[c]:[];
+  if(d.storeName)$("storename").value=d.storeName;S.ver=d.version;refresh()}
 async function save(col,obj){
   if(!obj.id)obj.id=Date.now().toString(36)+Math.random().toString(36).slice(2,6);
-  if(S.mode==="cloud"){const {id,...rest}=obj;try{await S.db.doc(col+"/"+id).set(rest)}catch(e){toast("Save failed. Try again.");return}}
+  if(remote()){const {id,...rest}=obj;if(!await srv("PUT","doc/"+col+"/"+id,rest)){toast("Save failed. Check your connection and try again.");return}const a=S.data[col],i=a.findIndex(x=>x.id===id);if(i<0)a.push(obj);else a[i]=obj}
+  else if(S.mode==="cloud"){const {id,...rest}=obj;try{await S.db.doc(col+"/"+id).set(rest)}catch(e){toast("Save failed. Try again.");return}}
   else{const a=S.data[col],i=a.findIndex(x=>x.id===obj.id);if(i<0)a.push(obj);else a[i]=obj;lsSave()}
   refresh();
 }
 async function del(col,id){
-  if(S.mode==="cloud"){try{await S.db.doc(col+"/"+id).delete()}catch(e){toast("Delete failed.");return}}
+  if(remote()){if(!await srv("DELETE","doc/"+col+"/"+id)){toast("Delete failed. Check your connection and try again.");return}S.data[col]=S.data[col].filter(x=>x.id!==id)}
+  else if(S.mode==="cloud"){try{await S.db.doc(col+"/"+id).delete()}catch(e){toast("Delete failed.");return}}
   else{S.data[col]=S.data[col].filter(x=>x.id!==id);lsSave()}
   refresh();
 }
 function fileSave(){clearTimeout(fileSave.t);fileSave.t=setTimeout(()=>{fetch("api/data",{method:"PUT",body:JSON.stringify({...S.data,storeName:$("storename").value})}).then(r=>{if(!r.ok)throw 0}).catch(()=>toast("Could not write the data file. Download a backup now."))},250)}
 async function initFile(){
-  try{const r=await fetch("api/ping",{cache:"no-store"});if(!r.ok||(await r.text()).trim()!=="garment-ledger-ok")return false;
+  if(sheetCfg&&sheetCfg.url&&sheetCfg.key){S.mode="sheet";setMode();
+    try{await syncServer()}catch(e){toast("Could not reach your Google Sheet. Retrying.")}
+    setInterval(async()=>{if(document.visibilityState!=="visible")return;try{if(S.ver===undefined){await syncServer();return}const v=await srv("GET","version");if(v&&v.v!==S.ver)await syncServer()}catch(e){}},window.GL_SHEET_POLL||60000);return true}
+  try{const r=await fetch("api/ping",{cache:"no-store"});if(!r.ok)return false;const t=(await r.text()).trim();
+    if(t==="garment-ledger-server-ok"){S.mode="server";setMode();$("logout").hidden=false;await syncServer();
+      setInterval(async()=>{try{const v=await srv("GET","version");if(v&&v.v!==S.ver){await syncServer()}}catch(e){}},8000);return true}
+    if(t!=="garment-ledger-ok")return false;
     const d=await (await fetch("api/data",{cache:"no-store"})).json();
     for(const c of COLS)S.data[c]=Array.isArray(d[c])?d[c]:[];
     if(d.storeName)$("storename").value=d.storeName;
@@ -232,7 +266,7 @@ init(){
   $("s-clear").onclick=()=>{cart=[];drawCart()};
   $("s-save").onclick=async()=>{
     if(!cart.length){toast("Add at least one item first.");return}
-    const inv=$("s-inv").value.trim()||nextInv(),date=$("s-date").dataset.t&&$("s-date").value?$("s-date").value:todayISO(),time=$("s-time").value||nowHM(),cust=$("s-cust").value.trim(),pay=$("s-pay").value,lines=cart;
+    let inv=$("s-inv").value.trim();if(remote()&&$("s-inv").dataset.auto!=="0"){const r=await srv("POST","invoice-no");if(r&&r.inv)inv=r.inv}if(!inv)inv=nextInv();const date=$("s-date").dataset.t&&$("s-date").value?$("s-date").value:todayISO(),time=$("s-time").value||nowHM(),cust=$("s-cust").value.trim(),pay=$("s-pay").value,lines=cart;
     cart=[];
     for(const c of lines)await save("sales",{date,time,inv,cust,pay,...c});
     $("s-time").value="";$("s-cust").value="";$("s-inv").dataset.auto="1";$("s-inv").value=nextInv();delete $("s-date").dataset.t;$("s-date").value=todayISO();
@@ -422,7 +456,8 @@ async function saveFile(name,text,mime){
   try{const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([text],{type:mime||"text/plain"}));a.download=name;document.body.appendChild(a);a.click();a.remove();return true}catch(e){return false}}
 async function restoreData(bk,mode){
   const d=bk.data,fix=a=>(Array.isArray(a)?a:[]).map(x=>({...x,id:x.id||Date.now().toString(36)+Math.random().toString(36).slice(2,6)}));
-  if(S.mode==="cloud"){
+  if(remote()){if(!await srv("POST","restore",{mode,data:d}))throw new Error("restore");await syncServer()}
+  else if(S.mode==="cloud"){
     for(const c of COLS){const inc=fix(d[c]);
       if(mode==="replace")for(const x of S.data[c])if(!inc.some(y=>y.id===x.id))await S.db.doc(c+"/"+x.id).delete();
       for(const {id,...rest} of inc)await S.db.doc(c+"/"+id).set(rest)}
@@ -430,7 +465,7 @@ async function restoreData(bk,mode){
     for(const c of COLS){const inc=fix(d[c]);if(mode==="replace")S.data[c]=inc;else{const m=new Map(S.data[c].map(x=>[x.id,x]));inc.forEach(x=>m.set(x.id,x));S.data[c]=[...m.values()]}}
     lsSave();
   }
-  if(bk.storeName){$("storename").value=bk.storeName;try{localStorage.setItem("garment-store-name",bk.storeName)}catch(e){}if(S.mode==="file")fileSave()}
+  if(bk.storeName){$("storename").value=bk.storeName;try{localStorage.setItem("garment-store-name",bk.storeName)}catch(e){}if(S.mode==="file")fileSave();if(remote())srv("PUT","settings",{storeName:bk.storeName})}
   refresh();
 }
 let pendingBk=null,confirmReplace=false;
@@ -438,7 +473,11 @@ V.backup={title:"Backup and restore",html:()=>`<div class="grid two">
 <div class="card"><h2>Back up everything</h2><p>Saves all items, stock movements, sales, expenses and credit bills in one file. Keep copies on a pen drive or email them to yourself.</p><div id="b-count" class="note"></div><div class="row" style="margin-top:12px"><button class="pri" id="b-dl">Download full backup</button></div><p class="note" id="b-last"></p></div>
 <div class="card"><h2>Restore from a backup</h2><label class="note" style="display:flex;flex-direction:column;gap:4px">Backup file (.json)<input type="file" id="b-file" accept=".json,application/json"></label><div id="b-prev" class="note" style="margin:10px 0">Choose a backup file to see what it holds.</div>
 <div class="row"><label><input type="radio" name="b-mode" id="b-merge" value="merge" checked style="width:auto"> Merge with current data</label><label><input type="radio" name="b-mode" id="b-replace" value="replace" style="width:auto"> Replace current data</label></div>
-<button class="pri" id="b-go" disabled>Restore</button></div></div>`,
+<button class="pri" id="b-go" disabled>Restore</button></div>
+<div class="card"><h2>Google Sheet storage</h2><p class="note" id="g-state"></p>
+<label class="note" style="display:flex;flex-direction:column;gap:4px">Web app address<input id="g-url" placeholder="https://script.google.com/macros/s/.../exec"></label>
+<label class="note" style="display:flex;flex-direction:column;gap:4px;margin-top:8px">Secret<input id="g-key" type="password" autocomplete="off"></label>
+<div class="row" style="margin-top:10px"><button class="pri" id="g-connect">Connect</button><button id="g-send">Send this browser's data to the sheet</button><button id="g-disc">Disconnect</button></div><p class="note" id="g-msg"></p></div></div>`,
 init(){
   pendingBk=null;confirmReplace=false;
   $("b-dl").onclick=async()=>{const bk={app:"garment-ledger",version:2,exportedAt:new Date().toISOString(),storeName:$("storename").value,data:S.data};
@@ -449,12 +488,24 @@ init(){
       const n=c=>(j.data[c]||[]).length;$("b-prev").textContent=`Backup from ${j.exportedAt?new Date(j.exportedAt).toLocaleString("en-IN"):"unknown date"}: ${n("items")} items, ${n("sales")} sale lines, ${n("expenses")} expenses, ${n("credits")} credit bills, ${n("stockmoves")} stock movements.`;$("b-go").disabled=false}
     catch(_){$("b-prev").textContent="That file is not a Garment ledger backup. Choose a .json file saved from the Backup page."}});
   document.querySelectorAll('[name="b-mode"]').forEach(r=>r.addEventListener("change",()=>{confirmReplace=false;$("b-go").textContent="Restore"}));
+  $("g-connect").onclick=async()=>{const url=$("g-url").value.trim(),key=$("g-key").value.trim();
+    if(!/^https:\/\/script\.google\.com\//.test(url)||!key){$("g-msg").textContent="Paste the web app address (it starts with https://script.google.com) and your secret.";return}
+    $("g-msg").textContent="Connecting...";const j=await sheetCall({action:"ping"},{url,key});
+    if(!j||!j.ok){$("g-msg").textContent="Could not connect. Check the address and secret, and that access is set to Anyone.";return}
+    try{localStorage.setItem("garment-sheet-cfg",JSON.stringify({url,key}))}catch(e){$("g-msg").textContent="This browser would not save the connection.";return}
+    location.reload()};
+  $("g-disc").onclick=()=>{try{localStorage.removeItem("garment-sheet-cfg")}catch(e){}location.reload()};
+  $("g-send").onclick=async()=>{if(S.mode!=="sheet"){$("g-msg").textContent="Connect to a sheet first.";return}
+    let local=null;try{local=JSON.parse(localStorage.getItem(LS)||"null")}catch(e){}
+    if(!local){$("g-msg").textContent="This browser has no saved data to send.";return}
+    $("g-msg").textContent="Sending...";const ok=await srv("POST","restore",{mode:"merge",data:local});
+    if(ok){await syncServer();$("g-msg").textContent="Done. This browser's data was added to the sheet."}else $("g-msg").textContent="Sending failed. Try again."};
   $("b-go").onclick=async()=>{if(!pendingBk)return;const mode=$("b-replace").checked?"replace":"merge";
     if(mode==="replace"&&!confirmReplace){confirmReplace=true;$("b-go").textContent="Click again to replace all current data";return}
     $("b-go").disabled=true;try{await restoreData(pendingBk,mode);toast("Data restored.");pendingBk=null;$("b-prev").textContent="Restore complete.";$("b-file").value=""}catch(e){toast("Restore failed. Your data was not fully changed.")}
     confirmReplace=false;$("b-go").textContent="Restore"};
 },
-refresh(){const d=S.data;$("b-count").textContent=`${d.items.length} items, ${d.sales.length} sale lines, ${d.expenses.length} expenses, ${d.credits.length} credit bills, ${d.stockmoves.length} stock movements.`;$("b-last").textContent=lastBackup()}};
+refresh(){const d=S.data;$("b-count").textContent=`${d.items.length} items, ${d.sales.length} sale lines, ${d.expenses.length} expenses, ${d.credits.length} credit bills, ${d.stockmoves.length} stock movements.`;$("b-last").textContent=lastBackup();$("g-state").textContent=S.mode==="sheet"?"Connected. Your records are stored in your Google Sheet and shared by every device that connects.":"Not connected. Connect to keep your records in a Google Sheet."}};
 
 /* ---------- router ---------- */
 let cur=null;
@@ -468,8 +519,9 @@ function refresh(){if(cur)V[cur].refresh()}
 $("month").value=month;
 $("month").addEventListener("change",e=>{if(e.target.value){month=e.target.value;refresh()}});
 $("storename").value=(()=>{try{return localStorage.getItem("garment-store-name")||"My garment store"}catch(e){return"My garment store"}})();
-$("storename").addEventListener("input",e=>{try{localStorage.setItem("garment-store-name",e.target.value)}catch(_){}if(S.mode==="file")fileSave()});
+$("storename").addEventListener("input",e=>{try{localStorage.setItem("garment-store-name",e.target.value)}catch(_){}if(S.mode==="file")fileSave();if(remote()){clearTimeout(window._sn);window._sn=setTimeout(()=>srv("PUT","settings",{storeName:e.target.value}),500)}});
 addEventListener("hashchange",show);
+$("logout").onclick=async()=>{await srv("POST","logout");location.reload()};
 lsLoad();setMode();show();initFile().then(ok=>{if(!ok)initDb()});
 (async()=>{try{const d=await claude.use("desktop");if(!d||d.fs)return;const st=await d.install.state(),b=$("install");
   if(st==="available"){b.hidden=false;b.textContent="Install desktop app";b.onclick=()=>d.install.request()}
